@@ -18,7 +18,7 @@ def get_current_user(
     if credentials is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Firebase authentication required.",
+            detail="Please sign in to continue.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -30,20 +30,21 @@ def get_current_user(
         import firebase_admin.auth as firebase_auth
 
         app = get_firebase_admin_app()
-        claims = firebase_auth.verify_id_token(token, app=app, check_revoked=True)
+        # Local RS256 verification using cached Firebase certs avoids an extra network call per request.
+        claims = firebase_auth.verify_id_token(token, app=app)
     except Exception as exc:
         firebase_error = exc
 
     if claims:
         uid = claims.get("uid") or claims.get("sub")
         if not uid:
-            raise HTTPException(status_code=401, detail="Firebase token has no user identity.")
+            raise HTTPException(status_code=401, detail="Your session could not be verified. Please sign in again.")
 
         firestore_client = get_firestore_client()
         if firestore_client is None:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="HisabPay database is temporarily unavailable. Please try again.",
+                detail="Service is temporarily unavailable. Please try again in a moment.",
             )
 
         user = db.get_user_by_id(uid)
@@ -85,8 +86,8 @@ def get_current_user(
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid, expired, or revoked Firebase ID token."
+        detail="Your session has expired. Please sign in again."
         if firebase_error is None
-        else "Firebase authentication could not verify this token. Check backend Firebase Admin credentials and project ID.",
+        else "Could not verify your account session. Please sign in again.",
         headers={"WWW-Authenticate": "Bearer"},
     )

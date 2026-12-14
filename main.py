@@ -1,6 +1,8 @@
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -42,6 +44,27 @@ app = FastAPI(
     debug=settings.DEBUG,
     lifespan=lifespan,
 )
+logger = logging.getLogger("hisabpay.api")
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    logger.warning("Validation error on %s: %s", request.url.path, exc.errors())
+    first_err = exc.errors()[0] if exc.errors() else {}
+    msg = str(first_err.get("msg") or "").strip()
+    if msg.lower().startswith("value error, "):
+        msg = msg[13:].strip()
+    friendly = msg if (msg and "field required" not in msg.lower() and "input should be" not in msg.lower()) else "Please check your entered details and try again."
+    return JSONResponse(status_code=422, content={"detail": friendly})
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled error on %s", request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Something went wrong while processing your request. Please try again."},
+    )
 
 # CORS Middleware
 app.add_middleware(

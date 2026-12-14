@@ -22,7 +22,7 @@ _PENDING_OTPS: dict = {}
 @router.post("/register", response_model=TokenResponse)
 def register(user_in: UserCreate):
     if settings.ENVIRONMENT.lower() in {"production", "prod"}:
-        raise HTTPException(status_code=410, detail="Register in the HisabPay app using Firebase Authentication, then call /api/auth/sync.")
+        raise HTTPException(status_code=410, detail="Please create your account using the sign-up screen in the HisabPay app.")
     existing = db.get_user_by_email(user_in.email)
     if existing:
         raise HTTPException(
@@ -57,7 +57,7 @@ def register(user_in: UserCreate):
 @router.post("/login", response_model=TokenResponse)
 def login(user_in: UserLogin):
     if settings.ENVIRONMENT.lower() in {"production", "prod"}:
-        raise HTTPException(status_code=410, detail="Sign in using Firebase Authentication in the HisabPay app and send its ID token.")
+        raise HTTPException(status_code=410, detail="Please sign in using the login screen in the HisabPay app.")
     user = db.get_user_by_email(user_in.email)
     if not user or not verify_password(user_in.password, user.get("hashed_password", "")):
         raise HTTPException(
@@ -151,7 +151,7 @@ def google_login(payload: GoogleAuthRequest):
     if settings.ENVIRONMENT.lower() in {"production", "prod"}:
         raise HTTPException(
             status_code=410,
-            detail="Sign in using Firebase Google Authentication in the HisabPay app and send its ID token to /api/auth/sync.",
+            detail="Please use Continue with Google on the app login screen.",
         )
     email_clean = payload.email.strip().lower()
     if "@" not in email_clean:

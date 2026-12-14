@@ -123,8 +123,9 @@ def get_annual_report(
 @router.get("/friends")
 def get_friends_report(current_user: dict = Depends(get_current_user)):
     user_id = current_user["uid"]
-    contacts = db.get_contacts(user_id)
-    transactions = db.get_transactions(user_id)
+    with db.user_read_scope(user_id, ("_contacts", "_transactions")):
+        contacts = db.get_contacts(user_id)
+        transactions = db.get_transactions(user_id)
 
     friend_summaries = []
     for c in contacts:
@@ -179,7 +180,24 @@ def export_transactions_csv(current_user: dict = Depends(get_current_user)):
         headers={"Content-Disposition": f"attachment; filename=hisabpay_export_{datetime.now().strftime('%Y%m%d')}.csv"}
     )
 
-@router.get("/wrapped")
+@router.get("/overview")
+def get_reports_overview(
+    year: int = Query(None, ge=2020, le=2030),
+    current_user: dict = Depends(get_current_user),
+):
+    """Combined analytics payload (monthly trends, friend stats, categories, annual) in one request."""
+    user_id = current_user["uid"]
+    with db.user_read_scope(user_id, ("_contacts", "_transactions")):
+        monthly = get_monthly_analytics(current_user=current_user)
+        categories = get_category_breakdown(current_user=current_user)
+        annual = get_annual_report(year=year, current_user=current_user)
+        friends = get_friends_report(current_user=current_user)
+    return {
+        "monthly": monthly,
+        "categories": categories,
+        "annual": annual,
+        "friends": friends,
+    }
 def get_monthly_wrapped(
     month: Optional[int] = Query(None),
     year: Optional[int] = Query(None),

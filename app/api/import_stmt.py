@@ -25,9 +25,10 @@ _CONTENT_TYPE_EXT_MAP = {
     "text/plain": "txt",
     "application/pdf": "pdf",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-    "application/vnd.ms-excel": "xlsx",
+    "application/vnd.ms-excel": "xls",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
 }
+_ALLOWED_IMPORT_EXTENSIONS = {"csv", "txt", "xlsx", "xls", "pdf", "docx"}
 
 
 @router.post("/preview", response_model=ImportPreviewResponse)
@@ -37,45 +38,51 @@ async def preview_statement(
     current_user: dict = Depends(get_current_user)
 ):
     """
-    Parse CSV/TXT, XLSX Excel, text-based PDF, or DOCX bank statements.
+    Parse CSV/TXT, Excel (XLSX/XLS), text-based PDF, or DOCX bank statements.
     Scanned/image-only PDFs require OCR and are rejected with a helpful message.
     """
     raw_name = (filename or file.filename or "").strip().lower()
     extension = raw_name.rsplit(".", 1)[-1] if "." in raw_name else ""
-    if extension not in {"csv", "txt", "xlsx", "pdf", "docx"}:
+    if extension not in _ALLOWED_IMPORT_EXTENSIONS:
         fallback_name = (file.filename or "").strip().lower()
         extension = fallback_name.rsplit(".", 1)[-1] if "." in fallback_name else ""
-    if extension not in {"csv", "txt", "xlsx", "pdf", "docx"} and file.content_type:
+    if extension not in _ALLOWED_IMPORT_EXTENSIONS and file.content_type:
         extension = _CONTENT_TYPE_EXT_MAP.get(file.content_type.split(";")[0].strip().lower(), "")
 
-    if extension not in {"csv", "txt", "xlsx", "pdf", "docx"}:
+    if extension not in _ALLOWED_IMPORT_EXTENSIONS:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Supported formats: CSV, TXT, XLSX, text-based PDF, and DOCX."
+            detail="Unsupported file type. Please upload a CSV, Excel (XLSX/XLS), text PDF, or Word statement."
         )
 
     content_bytes = await file.read()
     if not content_bytes:
-        raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+        raise HTTPException(status_code=400, detail="The selected file appears to be empty.")
     if len(content_bytes) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="File is too large. Maximum size is 10 MB.")
+        raise HTTPException(status_code=413, detail="This file is too large. Please upload a file under 10 MB.")
 
     user_id = current_user["uid"]
-    contacts = db.get_contacts(user_id)
-    transactions = db.get_transactions(user_id)
+    with db.user_read_scope(user_id, ("_contacts", "_transactions")):
+        contacts = db.get_contacts(user_id)
+        transactions = db.get_transactions(user_id)
 
     try:
         if extension == "pdf":
             from pypdf import PdfReader
             reader = PdfReader(BytesIO(content_bytes))
+            if getattr(reader, "is_encrypted", False):
+                raise HTTPException(
+                    status_code=422,
+                    detail="This PDF is password-protected. Please unlock or export it as an unencrypted PDF or CSV."
+                )
             extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
             if not extracted.strip():
                 raise HTTPException(
                     status_code=422,
-                    detail="This PDF contains no selectable text. Scanned PDFs need OCR; please export a text-based statement or CSV."
+                    detail="This PDF looks like a scanned image with no selectable text. Please download the text PDF or CSV statement from your bank or UPI app."
                 )
             preview = StatementParser.parse_statement_text(extracted, contacts, transactions)
-        elif extension == "xlsx":
+        elif extension in {"xlsx", "xls"}:
             preview = StatementParser.parse_xlsx_bytes(content_bytes, contacts, transactions)
         elif extension == "docx":
             from docx import Document
@@ -87,15 +94,20 @@ async def preview_statement(
                     table_lines.append(",".join(cell.text.replace(",", " ") for cell in row.cells))
             extracted = "\n".join(paragraphs + table_lines)
             if not extracted.strip():
-                raise HTTPException(status_code=422, detail="No readable text was found in this Word document.")
+                raise HTTPException(status_code=422, detail="No readable transactions were found in this document.")
             preview = StatementParser.parse_statement_text(extracted, contacts, transactions)
         else:
             csv_text = content_bytes.decode("utf-8-sig", errors="replace")
             preview = StatementParser.parse_csv_content(csv_text, contacts, transactions)
     except HTTPException:
         raise
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"Could not read this {extension.upper()} file: {str(exc)}")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        raise HTTPException(
+            status_code=422,
+            detail="We could not extract transactions from this file. Please try exporting your statement as CSV, Excel, or a text-based PDF."
+        )
 
     return preview
 
@@ -111,66 +123,67 @@ def confirm_import(
     without creating duplicate contacts.
     """
     user_id = current_user["uid"]
-    existing_contacts = db.get_contacts(user_id)
-    contacts_by_id = {c.id: c for c in existing_contacts}
-    contacts_by_name = {c.name.strip().lower(): c for c in existing_contacts if c.name}
-    contacts_by_upi = {c.upi_id.strip().lower(): c for c in existing_contacts if c.upi_id}
-
     created_items = []
     auto_created_contacts: List[ContactResponse] = []
 
-    for item in payload.transactions:
-        resolved_contact = contacts_by_id.get(item.contact_id) if item.contact_id else None
+    with db.user_write_scope(user_id, ("_contacts", "_transactions"), ("_contacts", "_transactions")):
+        existing_contacts = db.get_contacts(user_id)
+        contacts_by_id = {c.id: c for c in existing_contacts}
+        contacts_by_name = {c.name.strip().lower(): c for c in existing_contacts if c.name}
+        contacts_by_upi = {c.upi_id.strip().lower(): c for c in existing_contacts if c.upi_id}
 
-        if not resolved_contact and item.upi_id:
-            resolved_contact = contacts_by_upi.get(item.upi_id.strip().lower())
+        for item in payload.transactions:
+            resolved_contact = contacts_by_id.get(item.contact_id) if item.contact_id else None
 
-        candidate_name = (
-            (item.contact_name or "").strip()
-            or (ContactMatcher.extract_person_name(item.description or "") or "").strip()
-        )
-        if not resolved_contact and candidate_name:
-            resolved_contact = contacts_by_name.get(candidate_name.lower())
+            if not resolved_contact and item.upi_id:
+                resolved_contact = contacts_by_upi.get(item.upi_id.strip().lower())
 
-        if not resolved_contact:
-            if not candidate_name:
-                candidate_name = "Bank Statement Entry"
+            candidate_name = (
+                (item.contact_name or "").strip()
+                or (ContactMatcher.extract_person_name(item.description or "") or "").strip()
+            )
+            if not resolved_contact and candidate_name:
                 resolved_contact = contacts_by_name.get(candidate_name.lower())
 
             if not resolved_contact:
-                detected_upi = item.upi_id or ContactMatcher.extract_upi_id(item.description or "")
-                new_contact = db.create_contact(
-                    user_id,
-                    ContactCreate(
-                        name=candidate_name[:80],
-                        upi_id=detected_upi,
-                        notes="Auto-added from bank/UPI statement import",
-                        preferred_currency=item.currency or "INR",
-                    ),
-                )
-                contacts_by_id[new_contact.id] = new_contact
-                contacts_by_name[new_contact.name.strip().lower()] = new_contact
-                if new_contact.upi_id:
-                    contacts_by_upi[new_contact.upi_id.strip().lower()] = new_contact
-                auto_created_contacts.append(new_contact)
-                resolved_contact = new_contact
+                if not candidate_name:
+                    candidate_name = "Bank Statement Entry"
+                    resolved_contact = contacts_by_name.get(candidate_name.lower())
 
-        created = db.create_transaction(user_id, TransactionCreate(
-            contact_id=resolved_contact.id,
-            amount=item.amount,
-            currency=item.currency or "INR",
-            direction=item.direction,
-            classification=item.classification,
-            payment_method=item.payment_method,
-            reference_id=item.reference_id,
-            transaction_date=item.transaction_date,
-            description=item.description,
-            category=item.category or "General",
-            source=TransactionSource.STATEMENT_IMPORT,
-            status=TransactionStatus.CONFIRMED,
-            confidence=1.0
-        ))
-        created_items.append(created)
+                if not resolved_contact:
+                    detected_upi = item.upi_id or ContactMatcher.extract_upi_id(item.description or "")
+                    new_contact = db.create_contact(
+                        user_id,
+                        ContactCreate(
+                            name=candidate_name[:80],
+                            upi_id=detected_upi,
+                            notes="Auto-added from bank/UPI statement import",
+                            preferred_currency=item.currency or "INR",
+                        ),
+                    )
+                    contacts_by_id[new_contact.id] = new_contact
+                    contacts_by_name[new_contact.name.strip().lower()] = new_contact
+                    if new_contact.upi_id:
+                        contacts_by_upi[new_contact.upi_id.strip().lower()] = new_contact
+                    auto_created_contacts.append(new_contact)
+                    resolved_contact = new_contact
+
+            created = db.create_transaction(user_id, TransactionCreate(
+                contact_id=resolved_contact.id,
+                amount=item.amount,
+                currency=item.currency or "INR",
+                direction=item.direction,
+                classification=item.classification,
+                payment_method=item.payment_method,
+                reference_id=item.reference_id,
+                transaction_date=item.transaction_date,
+                description=item.description,
+                category=item.category or "General",
+                source=TransactionSource.STATEMENT_IMPORT,
+                status=TransactionStatus.CONFIRMED,
+                confidence=1.0
+            ))
+            created_items.append(created)
 
     return ImportConfirmResponse(
         imported_count=len(created_items),

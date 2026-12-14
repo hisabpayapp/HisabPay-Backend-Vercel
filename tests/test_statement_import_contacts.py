@@ -145,3 +145,42 @@ def test_confirm_import_auto_adds_unique_contacts_and_reuses_existing(isolated_c
     assert txns[0]["contact_id"] == rahul_id
     assert txns[1]["contact_id"] == rahul_id
     assert txns[2]["contact_id"] == existing_priya.id
+
+
+def test_preview_statement_handles_bank_headers_word_dates_and_amount_type_column(isolated_client):
+    client, _ = isolated_client
+    csv_body = "\n".join([
+        "Account Holder,Om Jadhav",
+        "Account Number,XXXXXX1234",
+        "",
+        "Txn Date,Description,Amount,Type,Closing Balance",
+        "14 Dec 2026,UPI/DR/412345678902/AMIT KUMAR/amit@ybl/Lunch,450.00,DR,12000.00",
+        "15 Dec 2026,UPI/CR/412345678903/NEHA PATEL/neha@oksbi/Split,300.00,CR,12300.00",
+    ]).encode("utf-8")
+
+    res = client.post(
+        "/api/import/preview?filename=hdfc_export.csv",
+        files={"file": ("hdfc_export.csv", io.BytesIO(csv_body), "text/csv")},
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["valid_transactions"] == 2
+    assert data["total_outgoing"] == pytest.approx(450.0)
+    assert data["total_incoming"] == pytest.approx(300.0)
+    assert data["items"][0]["direction"] == "outgoing"
+    assert data["items"][1]["direction"] == "incoming"
+
+
+def test_preview_statement_parses_multiline_pdf_like_text(isolated_client):
+    from app.services.statement_parser import StatementParser
+
+    pdf_text = "\n".join([
+        "Statement Summary",
+        "14/12/2026 UPI/DR/111122223333/ROHAN DESHMUKH",
+        "rohan@okaxis/Dinner 650.00 0.00 18500.00",
+        "15 Dec 2026 Paid to Priya Verma",
+        "DEBIT ₹400.00",
+    ])
+    preview = StatementParser.parse_statement_text(pdf_text, [], [])
+    assert preview.valid_transactions >= 1
+    assert preview.total_outgoing >= 650.0

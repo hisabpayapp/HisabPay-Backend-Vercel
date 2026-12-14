@@ -1,11 +1,15 @@
-﻿import hashlib
+﻿import copy
+import hashlib
 import threading
+import time
 import urllib.parse
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import wraps
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from app.core.firebase import get_firestore_client
 from app.models.schemas import (
@@ -53,6 +57,18 @@ _STATE_COLLECTIONS = {
     "_emis": "emis",
 }
 _state_local = threading.local()
+_USER_CACHE_TTL_SECONDS = 45.0
+
+
+def _dt_sort_key(dt_val: Any) -> datetime:
+    if isinstance(dt_val, str):
+        try:
+            dt_val = datetime.fromisoformat(dt_val.replace("Z", "+00:00"))
+        except Exception:
+            return datetime.min.replace(tzinfo=timezone.utc)
+    if isinstance(dt_val, datetime):
+        return dt_val.replace(tzinfo=timezone.utc) if dt_val.tzinfo is None else dt_val.astimezone(timezone.utc)
+    return datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _firestore_value(value):
@@ -65,30 +81,114 @@ def _firestore_value(value):
     return value
 
 
-def _persist_user_state(method):
-    """Load a user's Firestore subcollections once per outer DataStore operation."""
-    @wraps(method)
-    def wrapped(self, *args, **kwargs):
-        user_id = args[0] if args else kwargs.get("user_id")
-        client = get_firestore_client()
-        if client is None or not user_id:
-            return method(self, *args, **kwargs)
-        depth = getattr(_state_local, "depth", 0)
-        if depth:
-            _state_local.depth = depth + 1
+def _scope_enter(
+    store: "DataStore",
+    user_id: Optional[str],
+    client,
+    read_attrs: Iterable[str],
+    write_attrs: Iterable[str] = (),
+) -> Tuple[bool, Tuple[str, ...]]:
+    """
+    Enter a scoped unit-of-work loading only the required Firestore subcollections.
+    Multiple collections are streamed in parallel when >1 collection is requested.
+    """
+    read_set = tuple(dict.fromkeys(read_attrs))
+    write_set = tuple(dict.fromkeys(write_attrs))
+    depth = getattr(_state_local, "depth", 0)
+    if depth:
+        _state_local.depth = depth + 1
+        _state_local.dirty_attrs.update(write_set)
+        missing = [a for a in read_set if a not in _state_local.loaded_attrs]
+        if missing:
+            store._load_firestore_collections(user_id, client, missing)
+            _state_local.loaded_attrs.update(missing)
+        return False, ()
+
+    _state_local.depth = 1
+    _state_local.loaded_attrs = set(read_set)
+    _state_local.dirty_attrs = set(write_set)
+    store._load_firestore_collections(user_id, client, read_set)
+    return True, read_set
+
+
+def _scope_exit(store: "DataStore", user_id: Optional[str], client, is_outer: bool) -> None:
+    if not is_outer:
+        _state_local.depth -= 1
+        return
+    try:
+        dirty = tuple(_state_local.dirty_attrs)
+        if dirty:
+            store._save_firestore_collections(user_id, client, dirty)
+    finally:
+        _state_local.depth = 0
+        _state_local.loaded_attrs = set()
+        _state_local.dirty_attrs = set()
+
+
+def _read_user_state(*collections: str):
+    """Load only the required user Firestore subcollection(s) without writing back."""
+    read_attrs = collections or tuple(_STATE_COLLECTIONS.keys())
+
+    def decorator(method):
+        @wraps(method)
+        def wrapped(self, *args, **kwargs):
+            user_id = args[0] if args else kwargs.get("user_id")
+            client = get_firestore_client()
+            if client is None or not user_id:
+                return method(self, *args, **kwargs)
+            is_outer, _ = _scope_enter(self, user_id, client, read_attrs, ())
             try:
                 return method(self, *args, **kwargs)
             finally:
-                _state_local.depth -= 1
-        _state_local.depth = 1
-        try:
-            self._load_firestore_state(user_id, client)
-            result = method(self, *args, **kwargs)
-            self._save_firestore_state(user_id, client)
-            return result
-        finally:
-            _state_local.depth = 0
-    return wrapped
+                if is_outer:
+                    _state_local.depth = 0
+                    _state_local.loaded_attrs = set()
+                    _state_local.dirty_attrs = set()
+                else:
+                    _state_local.depth -= 1
+
+        return wrapped
+
+    return decorator
+
+
+def _write_user_state(read_collections: Iterable[str], write_collections: Optional[Iterable[str]] = None):
+    """Load only required collection(s) and persist only modified collection(s)."""
+    read_attrs = tuple(read_collections)
+    write_attrs = tuple(write_collections) if write_collections is not None else read_attrs
+
+    def decorator(method):
+        @wraps(method)
+        def wrapped(self, *args, **kwargs):
+            user_id = args[0] if args else kwargs.get("user_id")
+            client = get_firestore_client()
+            if client is None or not user_id:
+                return method(self, *args, **kwargs)
+            is_outer, _ = _scope_enter(self, user_id, client, read_attrs, write_attrs)
+            try:
+                result = method(self, *args, **kwargs)
+                if is_outer:
+                    _scope_exit(self, user_id, client, True)
+                return result
+            except Exception:
+                if is_outer:
+                    _state_local.depth = 0
+                    _state_local.loaded_attrs = set()
+                    _state_local.dirty_attrs = set()
+                raise
+            finally:
+                if not is_outer:
+                    _state_local.depth -= 1
+
+        return wrapped
+
+    return decorator
+
+
+def _persist_user_state(method):
+    """Backward-compatible full-state persistence decorator for bulk operations."""
+    all_cols = tuple(_STATE_COLLECTIONS.keys())
+    return _write_user_state(all_cols, all_cols)(method)
 
 
 class DataStore:
@@ -112,32 +212,99 @@ class DataStore:
         self._subscriptions: Dict[str, Dict[str, dict]] = {}
         self._emis: Dict[str, Dict[str, dict]] = {}
         self._loaded_snapshots: Dict[str, Dict[str, dict]] = {}
+        self._user_cache: Dict[str, Tuple[float, dict]] = {}
+        self._user_cache_lock = threading.Lock()
+
+    @contextmanager
+    def user_read_scope(self, user_id: str, collections: Iterable[str]):
+        """Batch multiple read-only calls into one parallel Firestore load."""
+        client = get_firestore_client()
+        if client is None or not user_id:
+            yield
+            return
+        is_outer, _ = _scope_enter(self, user_id, client, collections, ())
+        try:
+            yield
+        finally:
+            if is_outer:
+                _state_local.depth = 0
+                _state_local.loaded_attrs = set()
+                _state_local.dirty_attrs = set()
+            else:
+                _state_local.depth -= 1
+
+    @contextmanager
+    def user_write_scope(
+        self,
+        user_id: str,
+        read_collections: Iterable[str],
+        write_collections: Optional[Iterable[str]] = None,
+    ):
+        """Batch multiple mutations into one load and one diff-based commit."""
+        client = get_firestore_client()
+        if client is None or not user_id:
+            yield
+            return
+        write_cols = tuple(write_collections) if write_collections is not None else tuple(read_collections)
+        is_outer, _ = _scope_enter(self, user_id, client, read_collections, write_cols)
+        try:
+            yield
+            if is_outer:
+                _scope_exit(self, user_id, client, True)
+        except Exception:
+            if is_outer:
+                _state_local.depth = 0
+                _state_local.loaded_attrs = set()
+                _state_local.dirty_attrs = set()
+            raise
+        finally:
+            if not is_outer:
+                _state_local.depth -= 1
+
+    def _stream_collection(self, user_id: str, client, attr: str) -> Tuple[str, Dict[str, dict], Dict[str, dict]]:
+        collection_name = _STATE_COLLECTIONS[attr]
+        bucket: Dict[str, dict] = {}
+        docs = client.collection("users").document(user_id).collection(collection_name).stream()
+        for snap in docs:
+            data = snap.to_dict() or {}
+            data.setdefault("id", snap.id)
+            bucket[snap.id] = data
+        snapshot = {key: _firestore_value(copy.deepcopy(value)) for key, value in bucket.items()}
+        return attr, bucket, snapshot
+
+    def _load_firestore_collections(self, user_id: str, client, attrs: Iterable[str]) -> None:
+        target_attrs = [a for a in attrs if a in _STATE_COLLECTIONS]
+        if not target_attrs:
+            return
+        user_snaps = self._loaded_snapshots.setdefault(user_id, {})
+        if len(target_attrs) == 1:
+            attr, bucket, snap = self._stream_collection(user_id, client, target_attrs[0])
+            getattr(self, attr)[user_id] = bucket
+            user_snaps[attr] = snap
+            return
+        with ThreadPoolExecutor(max_workers=min(8, len(target_attrs))) as pool:
+            for attr, bucket, snap in pool.map(lambda a: self._stream_collection(user_id, client, a), target_attrs):
+                getattr(self, attr)[user_id] = bucket
+                user_snaps[attr] = snap
 
     def _load_firestore_state(self, user_id: str, client) -> None:
-        snapshots = {}
-        for attr, collection_name in _STATE_COLLECTIONS.items():
-            bucket = {}
-            docs = client.collection("users").document(user_id).collection(collection_name).stream()
-            for snap in docs:
-                data = snap.to_dict() or {}
-                data.setdefault("id", snap.id)
-                bucket[snap.id] = data
-            getattr(self, attr)[user_id] = bucket
-            snapshots[attr] = {key: dict(value) for key, value in bucket.items()}
-        self._loaded_snapshots[user_id] = snapshots
+        self._load_firestore_collections(user_id, client, _STATE_COLLECTIONS.keys())
 
-    def _save_firestore_state(self, user_id: str, client) -> None:
-        # Keep each feature in its own subcollection and chunk writes under Firestore's 500-op batch limit.
-        for attr, collection_name in _STATE_COLLECTIONS.items():
+    def _save_firestore_collections(self, user_id: str, client, attrs: Iterable[str]) -> None:
+        target_attrs = [a for a in attrs if a in _STATE_COLLECTIONS]
+        user_snaps = self._loaded_snapshots.setdefault(user_id, {})
+        for attr in target_attrs:
+            collection_name = _STATE_COLLECTIONS[attr]
             collection = client.collection("users").document(user_id).collection(collection_name)
             current = getattr(self, attr).get(user_id, {})
-            existing = {snap.id for snap in collection.stream()}
-            previous = self._loaded_snapshots.get(user_id, {}).get(attr, {})
+            previous = user_snaps.get(attr, {})
             operations = []
-            for doc_id in existing - set(current.keys()):
+            for doc_id in set(previous.keys()) - set(current.keys()):
                 operations.append(("delete", collection.document(doc_id), None))
+            next_snapshot: Dict[str, dict] = {}
             for doc_id, value in current.items():
-                normalized = _firestore_value(value)
+                normalized = _firestore_value(copy.deepcopy(value))
+                next_snapshot[doc_id] = normalized
                 if doc_id not in previous or normalized != previous[doc_id]:
                     operations.append(("set", collection.document(doc_id), normalized))
             for offset in range(0, len(operations), 450):
@@ -149,11 +316,16 @@ class DataStore:
                         batch.set(ref, payload, merge=False)
                 if operations[offset:offset + 450]:
                     batch.commit()
-            self._loaded_snapshots.setdefault(user_id, {})[attr] = {
-                key: dict(value) for key, value in current.items()
-            }
+            user_snaps[attr] = next_snapshot
+
+    def _save_firestore_state(self, user_id: str, client) -> None:
+        self._save_firestore_collections(user_id, client, _STATE_COLLECTIONS.keys())
 
     # --- Users ---
+
+    def _invalidate_user_cache(self, uid: str) -> None:
+        with self._user_cache_lock:
+            self._user_cache.pop(uid, None)
 
     def create_user(self, user_dict: dict) -> dict:
         uid = user_dict.get("uid") or str(uuid.uuid4())
@@ -163,6 +335,8 @@ class DataStore:
             payload = _firestore_value(user_dict)
             payload["email_normalized"] = str(user_dict.get("email", "")).strip().lower()
             client.collection("users").document(uid).set(payload, merge=True)
+            with self._user_cache_lock:
+                self._user_cache[uid] = (time.monotonic() + _USER_CACHE_TTL_SECONDS, dict(payload))
         else:
             self._users[uid] = user_dict
         return user_dict
@@ -204,11 +378,18 @@ class DataStore:
     def get_user_by_id(self, uid: str) -> Optional[dict]:
         client = get_firestore_client()
         if client is not None:
+            now_mono = time.monotonic()
+            with self._user_cache_lock:
+                cached = self._user_cache.get(uid)
+                if cached and cached[0] > now_mono:
+                    return dict(cached[1])
             snap = client.collection("users").document(uid).get()
             if not snap.exists:
                 return None
             data = snap.to_dict() or {}
             data.setdefault("uid", uid)
+            with self._user_cache_lock:
+                self._user_cache[uid] = (now_mono + _USER_CACHE_TTL_SECONDS, dict(data))
             return data
         return self._users.get(uid)
 
@@ -221,6 +402,8 @@ class DataStore:
             existing = snap.to_dict() if snap.exists else {"uid": uid}
             merged = {**(existing or {}), **clean_updates, "uid": uid}
             ref.set(_firestore_value(clean_updates), merge=True)
+            with self._user_cache_lock:
+                self._user_cache[uid] = (time.monotonic() + _USER_CACHE_TTL_SECONDS, dict(merged))
             return merged
         user = self._users.get(uid)
         if not user:
@@ -230,7 +413,7 @@ class DataStore:
 
     # --- Contacts ---
 
-    @_persist_user_state
+    @_read_user_state("_contacts")
     def get_contacts(self, user_id: str) -> List[ContactResponse]:
         user_contacts = self._contacts.get(user_id, {})
         now = datetime.now(timezone.utc)
@@ -247,13 +430,13 @@ class DataStore:
             results.append(ContactResponse(**cleaned))
         return results
 
-    @_persist_user_state
+    @_read_user_state("_contacts")
     def get_contact(self, user_id: str, contact_id: str) -> Optional[ContactResponse]:
         user_contacts = self._contacts.get(user_id, {})
         c = user_contacts.get(contact_id)
         return ContactResponse(**c) if c else None
 
-    @_persist_user_state
+    @_write_user_state(["_contacts"])
     def create_contact(self, user_id: str, data: ContactCreate) -> ContactResponse:
         now = datetime.now(timezone.utc)
         cid = f"contact_{uuid.uuid4().hex[:10]}"
@@ -278,7 +461,7 @@ class DataStore:
         self._contacts[user_id][cid] = contact_dict
         return ContactResponse(**contact_dict)
 
-    @_persist_user_state
+    @_write_user_state(["_contacts"])
     def update_contact(self, user_id: str, contact_id: str, data: ContactUpdate) -> Optional[ContactResponse]:
         user_contacts = self._contacts.get(user_id, {})
         if contact_id not in user_contacts:
@@ -289,7 +472,7 @@ class DataStore:
         existing.update(update_data)
         return ContactResponse(**existing)
 
-    @_persist_user_state
+    @_write_user_state(["_contacts", "_transactions"])
     def delete_contact(self, user_id: str, contact_id: str, delete_transactions: bool = True) -> bool:
         user_contacts = self._contacts.get(user_id, {})
         if contact_id in user_contacts:
@@ -304,7 +487,7 @@ class DataStore:
 
     # --- Transactions ---
 
-    @_persist_user_state
+    @_read_user_state("_contacts", "_transactions")
     def get_transactions(
         self,
         user_id: str,
@@ -327,9 +510,9 @@ class DataStore:
             t_copy = t.copy()
             t_copy["contact_name"] = c_name
             results.append(TransactionResponse(**t_copy))
-        return sorted(results, key=lambda x: x.transaction_date, reverse=True)
+        return sorted(results, key=lambda x: _dt_sort_key(x.transaction_date), reverse=True)
 
-    @_persist_user_state
+    @_read_user_state("_contacts", "_transactions")
     def get_transaction(self, user_id: str, txn_id: str) -> Optional[TransactionResponse]:
         user_txns = self._transactions.get(user_id, {})
         t = user_txns.get(txn_id)
@@ -340,7 +523,7 @@ class DataStore:
         t_copy["contact_name"] = c.get("name") if c else None
         return TransactionResponse(**t_copy)
 
-    @_persist_user_state
+    @_write_user_state(["_contacts", "_transactions"], ["_transactions"])
     def create_transaction(self, user_id: str, data: TransactionCreate) -> TransactionResponse:
         now = datetime.now(timezone.utc)
         if data.source == TransactionSource.NOTIFICATION and data.source_event_id:
@@ -388,7 +571,7 @@ class DataStore:
         t_copy["contact_name"] = c.get("name") if c else None
         return TransactionResponse(**t_copy)
 
-    @_persist_user_state
+    @_write_user_state(["_contacts", "_transactions"], ["_transactions"])
     def update_transaction(self, user_id: str, txn_id: str, data: TransactionUpdate) -> Optional[TransactionResponse]:
         user_txns = self._transactions.get(user_id, {})
         if txn_id not in user_txns:
@@ -403,7 +586,7 @@ class DataStore:
         existing_copy["contact_name"] = c.get("name") if c else None
         return TransactionResponse(**existing_copy)
 
-    @_persist_user_state
+    @_write_user_state(["_transactions"])
     def delete_transaction(self, user_id: str, txn_id: str) -> bool:
         user_txns = self._transactions.get(user_id, {})
         if txn_id in user_txns:
@@ -413,11 +596,11 @@ class DataStore:
 
     # --- Groups & Trip Mode ---
 
-    @_persist_user_state
+    @_read_user_state("_groups")
     def get_groups(self, user_id: str) -> List[GroupResponse]:
         return [GroupResponse(**g) for g in self._groups.get(user_id, {}).values()]
 
-    @_persist_user_state
+    @_write_user_state(["_groups"])
     def create_group(self, user_id: str, data: GroupCreate) -> GroupResponse:
         gid = f"grp_{uuid.uuid4().hex[:8]}"
         g_dict = {
@@ -440,7 +623,7 @@ class DataStore:
 
     # --- Reminders ---
 
-    @_persist_user_state
+    @_read_user_state("_reminders")
     def get_reminders(self, user_id: str) -> List[ReminderResponse]:
         now = datetime.now(timezone.utc)
         reminders = []
@@ -455,7 +638,7 @@ class DataStore:
             reminders.append(ReminderResponse(**r_copy))
         return reminders
 
-    @_persist_user_state
+    @_write_user_state(["_contacts", "_reminders"], ["_reminders"])
     def create_reminder(self, user_id: str, data: ReminderCreate) -> ReminderResponse:
         now = datetime.now(timezone.utc)
         rid = f"rem_{uuid.uuid4().hex[:8]}"
@@ -499,7 +682,7 @@ class DataStore:
         self._reminders[user_id][rid] = r_dict
         return ReminderResponse(**r_dict)
 
-    @_persist_user_state
+    @_write_user_state(["_reminders"])
     def settle_reminder(self, user_id: str, reminder_id: str) -> Optional[ReminderResponse]:
         user_rem = self._reminders.get(user_id, {})
         if reminder_id in user_rem:
@@ -507,7 +690,7 @@ class DataStore:
             return ReminderResponse(**user_rem[reminder_id])
         return None
 
-    @_persist_user_state
+    @_write_user_state(["_reminders"])
     def snooze_reminder(self, user_id: str, reminder_id: str, days: int = 3) -> Optional[ReminderResponse]:
         user_rem = self._reminders.get(user_id, {})
         if reminder_id in user_rem:
@@ -520,7 +703,7 @@ class DataStore:
             return ReminderResponse(**rem)
         return None
 
-    @_persist_user_state
+    @_write_user_state(["_reminders"])
     def cancel_reminder(self, user_id: str, reminder_id: str) -> bool:
         user_rem = self._reminders.get(user_id, {})
         if reminder_id in user_rem:
@@ -530,11 +713,11 @@ class DataStore:
 
     # --- Data Sources (Multi-Account) ---
 
-    @_persist_user_state
+    @_read_user_state("_data_sources")
     def get_data_sources(self, user_id: str) -> List[DataSourceItem]:
         return [DataSourceItem(**s) for s in self._data_sources.get(user_id, {}).values()]
 
-    @_persist_user_state
+    @_write_user_state(["_data_sources"])
     def create_data_source(self, user_id: str, data: DataSourceCreate) -> DataSourceItem:
         sid = f"src_{uuid.uuid4().hex[:8]}"
         item = {
@@ -553,7 +736,7 @@ class DataStore:
         self._data_sources[user_id][sid] = item
         return DataSourceItem(**item)
 
-    @_persist_user_state
+    @_write_user_state(["_data_sources"])
     def sync_data_source(self, user_id: str, source_id: str) -> Optional[DataSourceItem]:
         sources = self._data_sources.get(user_id, {})
         if source_id in sources:
@@ -564,11 +747,11 @@ class DataStore:
 
     # --- Personal Money Goals ---
 
-    @_persist_user_state
+    @_read_user_state("_money_goals")
     def get_money_goals(self, user_id: str) -> List[MoneyGoalResponse]:
         return [MoneyGoalResponse(**g) for g in self._money_goals.get(user_id, {}).values()]
 
-    @_persist_user_state
+    @_write_user_state(["_money_goals"])
     def create_money_goal(self, user_id: str, data: MoneyGoalCreate) -> MoneyGoalResponse:
         gid = f"goal_{uuid.uuid4().hex[:8]}"
         now = datetime.now(timezone.utc)
@@ -590,7 +773,7 @@ class DataStore:
         self._money_goals[user_id][gid] = item
         return MoneyGoalResponse(**item)
 
-    @_persist_user_state
+    @_write_user_state(["_money_goals"])
     def update_money_goal(self, user_id: str, goal_id: str, data: MoneyGoalUpdate) -> Optional[MoneyGoalResponse]:
         goals = self._money_goals.get(user_id, {})
         if goal_id not in goals:
@@ -614,7 +797,7 @@ class DataStore:
         goal["progress_percentage"] = min(100.0, round((current / target) * 100.0, 1)) if target > 0 else 0.0
         return MoneyGoalResponse(**goal)
 
-    @_persist_user_state
+    @_write_user_state(["_money_goals"])
     def delete_money_goal(self, user_id: str, goal_id: str) -> bool:
         goals = self._money_goals.get(user_id, {})
         if goal_id in goals:
@@ -624,18 +807,18 @@ class DataStore:
 
     # --- HisabPay Circles (Shared Relationships) ---
 
-    @_persist_user_state
+    @_read_user_state("_circles")
     def get_circles(self, user_id: str) -> List[CircleResponse]:
         return [CircleResponse(**c) for c in self._circles.get(user_id, {}).values()]
 
-    @_persist_user_state
+    @_read_user_state("_circles")
     def get_circle(self, user_id: str, circle_id: str) -> Optional[CircleResponse]:
         circles = self._circles.get(user_id, {})
         if circle_id in circles:
             return CircleResponse(**circles[circle_id])
         return None
 
-    @_persist_user_state
+    @_write_user_state(["_circles"])
     def create_circle(self, user_id: str, data: CircleCreate) -> CircleResponse:
         cid = f"circle_{uuid.uuid4().hex[:8]}"
         now = datetime.now(timezone.utc)
@@ -655,7 +838,7 @@ class DataStore:
         self._circles[user_id][cid] = item
         return CircleResponse(**item)
 
-    @_persist_user_state
+    @_write_user_state(["_contacts", "_circles"], ["_circles"])
     def create_circle_transaction(self, user_id: str, circle_id: str, data: CircleTransactionCreate) -> Optional[CircleTransactionResponse]:
         circles = self._circles.get(user_id, {})
         if circle_id not in circles:
@@ -689,7 +872,7 @@ class DataStore:
         circle["total_volume"] += data.amount
         return CircleTransactionResponse(**tx)
 
-    @_persist_user_state
+    @_write_user_state(["_circles"])
     def confirm_circle_transaction(self, user_id: str, circle_id: str, txn_id: str) -> bool:
         circles = self._circles.get(user_id, {})
         if circle_id in circles:
@@ -700,7 +883,7 @@ class DataStore:
                     return True
         return False
 
-    @_persist_user_state
+    @_write_user_state(["_circles"])
     def dispute_circle_transaction(self, user_id: str, circle_id: str, txn_id: str, reason: str) -> bool:
         circles = self._circles.get(user_id, {})
         if circle_id in circles:
@@ -714,7 +897,7 @@ class DataStore:
 
     # --- Receipt Scanning Storage ---
 
-    @_persist_user_state
+    @_write_user_state(["_receipts"])
     def save_receipt(self, user_id: str, receipt_data: dict) -> dict:
         rid = f"rec_{uuid.uuid4().hex[:8]}"
         receipt_data["id"] = rid
@@ -725,7 +908,7 @@ class DataStore:
         self._receipts[user_id][rid] = receipt_data
         return receipt_data
 
-    @_persist_user_state
+    @_read_user_state("_receipts")
     def get_receipts(self, user_id: str) -> List[dict]:
         return list(self._receipts.get(user_id, {}).values())
 
@@ -738,6 +921,7 @@ class DataStore:
     @_persist_user_state
     def reset_user_data(self, user_id: str) -> dict:
         """Clear all financial records for a user account."""
+        self._invalidate_user_cache(user_id)
         self._contacts[user_id] = {}
         self._transactions[user_id] = {}
         self._groups[user_id] = {}
@@ -753,7 +937,7 @@ class DataStore:
 
     # --- Monthly Budget Planner ---
 
-    @_persist_user_state
+    @_read_user_state("_budgets", "_transactions")
     def get_budgets(self, user_id: str, month: Optional[int] = None, year: Optional[int] = None) -> List[BudgetResponse]:
         now = datetime.now(timezone.utc)
         target_m = month or now.month
@@ -790,7 +974,7 @@ class DataStore:
                 ))
         return results
 
-    @_persist_user_state
+    @_write_user_state(["_budgets", "_transactions"], ["_budgets"])
     def create_or_update_budget(self, user_id: str, data: BudgetCreate) -> BudgetResponse:
         now = datetime.now(timezone.utc)
         target_m = data.month or now.month
@@ -819,7 +1003,7 @@ class DataStore:
                 return b_resp
         return BudgetResponse(**item)
 
-    @_persist_user_state
+    @_write_user_state(["_budgets"])
     def delete_budget(self, user_id: str, budget_id: str) -> bool:
         user_budgets = self._budgets.get(user_id, {})
         if budget_id in user_budgets:
@@ -829,11 +1013,11 @@ class DataStore:
 
     # --- Subscription & Recurring Payment Tracker ---
 
-    @_persist_user_state
+    @_read_user_state("_subscriptions")
     def get_subscriptions(self, user_id: str) -> List[SubscriptionResponse]:
         return [SubscriptionResponse(**s) for s in self._subscriptions.get(user_id, {}).values()]
 
-    @_persist_user_state
+    @_write_user_state(["_subscriptions"])
     def create_subscription(self, user_id: str, data: SubscriptionCreate) -> SubscriptionResponse:
         sid = f"sub_{uuid.uuid4().hex[:8]}"
         now = datetime.now(timezone.utc)
@@ -858,7 +1042,7 @@ class DataStore:
         self._subscriptions[user_id][sid] = item
         return SubscriptionResponse(**item)
 
-    @_persist_user_state
+    @_write_user_state(["_subscriptions"])
     def mark_subscription_paid(self, user_id: str, sub_id: str) -> Optional[SubscriptionResponse]:
         subs = self._subscriptions.get(user_id, {})
         if sub_id not in subs:
@@ -875,7 +1059,7 @@ class DataStore:
         sub["next_billing_date"] = curr_dt + timedelta(days=days)
         return SubscriptionResponse(**sub)
 
-    @_persist_user_state
+    @_write_user_state(["_subscriptions"])
     def toggle_subscription_status(self, user_id: str, sub_id: str) -> Optional[SubscriptionResponse]:
         subs = self._subscriptions.get(user_id, {})
         if sub_id not in subs:
@@ -884,7 +1068,7 @@ class DataStore:
         sub["status"] = "paused" if sub.get("status") == "active" else "active"
         return SubscriptionResponse(**sub)
 
-    @_persist_user_state
+    @_write_user_state(["_subscriptions"])
     def delete_subscription(self, user_id: str, sub_id: str) -> bool:
         subs = self._subscriptions.get(user_id, {})
         if sub_id in subs:
@@ -894,11 +1078,11 @@ class DataStore:
 
     # --- Loan & EMI Manager ---
 
-    @_persist_user_state
+    @_read_user_state("_emis")
     def get_emis(self, user_id: str) -> List[EMIResponse]:
         return [EMIResponse(**e) for e in self._emis.get(user_id, {}).values()]
 
-    @_persist_user_state
+    @_write_user_state(["_emis"])
     def create_emi(self, user_id: str, data: EMICreate) -> EMIResponse:
         eid = f"emi_{uuid.uuid4().hex[:8]}"
         now = datetime.now(timezone.utc)
@@ -928,7 +1112,7 @@ class DataStore:
         self._emis[user_id][eid] = item
         return EMIResponse(**item)
 
-    @_persist_user_state
+    @_write_user_state(["_emis"])
     def record_emi_payment(self, user_id: str, emi_id: str) -> Optional[EMIResponse]:
         emis = self._emis.get(user_id, {})
         if emi_id not in emis:
@@ -948,7 +1132,7 @@ class DataStore:
         emi["next_due_date"] = curr_dt + timedelta(days=30)
         return EMIResponse(**emi)
 
-    @_persist_user_state
+    @_write_user_state(["_emis"])
     def delete_emi(self, user_id: str, emi_id: str) -> bool:
         emis = self._emis.get(user_id, {})
         if emi_id in emis:
@@ -956,7 +1140,7 @@ class DataStore:
             return True
         return False
 
-    @_persist_user_state
+    @_write_user_state(["_contacts", "_groups"], ["_groups"])
     def add_group_expense(
         self,
         user_id: str,
@@ -1008,7 +1192,7 @@ class DataStore:
 
     # --- Data Backup & Restore ---
 
-    @_persist_user_state
+    @_read_user_state(*_STATE_COLLECTIONS.keys())
     def export_backup(self, user_id: str) -> dict:
         data_out: Dict[str, Any] = {
             "version": "1.0",

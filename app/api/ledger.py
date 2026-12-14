@@ -13,15 +13,40 @@ from app.models.schemas import (
 )
 from app.services.data_store import db
 from app.services.ledger_engine import LedgerCalculationEngine
+from app.services.repayment_detector import RepaymentDetector
 from app.api.deps import get_current_user
 
 router = APIRouter(prefix="/ledger", tags=["Ledger Calculations & KPIs"])
 
+@router.get("/bootstrap")
+def get_ledger_bootstrap(current_user: dict = Depends(get_current_user)):
+    """Single-request bootstrap payload combining dashboard KPIs, contacts, txns, groups, reminders, and repayment suggestions."""
+    user_id = current_user["uid"]
+    with db.user_read_scope(user_id, ("_contacts", "_transactions", "_groups", "_reminders")):
+        contacts = db.get_contacts(user_id)
+        transactions = db.get_transactions(user_id)
+        groups = db.get_groups(user_id)
+        reminders = db.get_reminders(user_id)
+
+    summary = LedgerCalculationEngine.calculate_dashboard_kpis(contacts, transactions)
+    pending_transactions = [t for t in transactions if t.status == TransactionStatus.PENDING_REVIEW]
+    repayment_suggestions = RepaymentDetector.find_all_pending_repayment_opportunities(contacts, transactions)
+    return {
+        "summary": summary,
+        "contacts": contacts,
+        "transactions": transactions,
+        "pending_transactions": pending_transactions,
+        "groups": groups,
+        "repayment_suggestions": repayment_suggestions,
+        "reminders": reminders,
+    }
+
 @router.get("/summary", response_model=DashboardKPISummary)
 def get_ledger_summary(current_user: dict = Depends(get_current_user)):
     user_id = current_user["uid"]
-    contacts = db.get_contacts(user_id)
-    transactions = db.get_transactions(user_id)
+    with db.user_read_scope(user_id, ("_contacts", "_transactions")):
+        contacts = db.get_contacts(user_id)
+        transactions = db.get_transactions(user_id)
 
     kpis = LedgerCalculationEngine.calculate_dashboard_kpis(contacts, transactions)
     return kpis
@@ -38,8 +63,9 @@ def get_who_owes_me(
     Computes top debtors, creditors, overdue loans, and recently settled accounts.
     """
     user_id = current_user["uid"]
-    contacts = db.get_contacts(user_id)
-    transactions = db.get_transactions(user_id)
+    with db.user_read_scope(user_id, ("_contacts", "_transactions")):
+        contacts = db.get_contacts(user_id)
+        transactions = db.get_transactions(user_id)
 
     res = LedgerCalculationEngine.calculate_who_owes_me(
         contacts=contacts,
@@ -53,8 +79,9 @@ def get_who_owes_me(
 @router.get("/outstanding")
 def get_outstanding_ledger(current_user: dict = Depends(get_current_user)):
     user_id = current_user["uid"]
-    contacts = db.get_contacts(user_id)
-    transactions = db.get_transactions(user_id)
+    with db.user_read_scope(user_id, ("_contacts", "_transactions")):
+        contacts = db.get_contacts(user_id)
+        transactions = db.get_transactions(user_id)
 
     kpis = LedgerCalculationEngine.calculate_dashboard_kpis(contacts, transactions)
 
@@ -85,12 +112,13 @@ def get_financial_health(current_user: dict = Depends(get_current_user)):
     recurring obligations, budget adherence, and emergency/savings goals progress.
     """
     user_id = current_user["uid"]
-    contacts = db.get_contacts(user_id)
-    transactions = db.get_transactions(user_id)
-    budgets = db.get_budgets(user_id)
-    subscriptions = [s for s in db.get_subscriptions(user_id) if s.status == "active"]
-    emis = [e for e in db.get_emis(user_id) if e.status == "active"]
-    goals = db.get_money_goals(user_id)
+    with db.user_read_scope(user_id, ("_contacts", "_transactions", "_budgets", "_subscriptions", "_emis", "_money_goals")):
+        contacts = db.get_contacts(user_id)
+        transactions = db.get_transactions(user_id)
+        budgets = db.get_budgets(user_id)
+        subscriptions = [s for s in db.get_subscriptions(user_id) if s.status == "active"]
+        emis = [e for e in db.get_emis(user_id) if e.status == "active"]
+        goals = db.get_money_goals(user_id)
 
     kpis = LedgerCalculationEngine.calculate_dashboard_kpis(contacts, transactions)
     active_txns = [
@@ -258,11 +286,12 @@ def get_unified_financial_timeline(
     upcoming subscriptions & EMIs, savings milestones, and budget alerts.
     """
     user_id = current_user["uid"]
-    txns = db.get_transactions(user_id)
-    subs = [s for s in db.get_subscriptions(user_id) if s.status == "active"]
-    emis = [e for e in db.get_emis(user_id) if e.status == "active"]
-    goals = db.get_money_goals(user_id)
-    budgets = db.get_budgets(user_id)
+    with db.user_read_scope(user_id, ("_contacts", "_transactions", "_subscriptions", "_emis", "_money_goals", "_budgets")):
+        txns = db.get_transactions(user_id)
+        subs = [s for s in db.get_subscriptions(user_id) if s.status == "active"]
+        emis = [e for e in db.get_emis(user_id) if e.status == "active"]
+        goals = db.get_money_goals(user_id)
+        budgets = db.get_budgets(user_id)
 
     feed: List[TimelineFeedItem] = []
 

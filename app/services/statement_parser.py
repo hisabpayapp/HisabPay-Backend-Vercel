@@ -1,10 +1,11 @@
-import io
 import csv
+from html.parser import HTMLParser
+import io
 import re
 import zipfile
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
-from typing import List, Optional, Any
+from datetime import datetime, timedelta, timezone
+from typing import List, Optional, Any, Tuple
 import pandas as pd
 from app.models.schemas import (
     NormalizedImportTransaction,
@@ -28,34 +29,122 @@ class StatementParser:
     """
 
     DATE_FORMATS = [
+        "%d/%m/%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S",
+        "%d/%m/%Y %H:%M", "%d-%m-%Y %H:%M", "%Y-%m-%d %H:%M",
+        "%d/%m/%Y %I:%M %p", "%d-%m-%Y %I:%M %p",
+        "%d %b %Y %H:%M:%S", "%d %b %Y %H:%M", "%d %b %Y %I:%M %p",
+        "%b %d %Y %I:%M %p", "%b %d %Y %H:%M",
         "%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y",
         "%Y-%m-%d", "%Y/%m/%d", "%d %b %Y", "%d-%b-%Y",
-        "%d %B %Y", "%d-%B-%Y", "%m/%d/%Y", "%m-%d-%Y"
+        "%d %b %y", "%d-%b-%y", "%b %d %Y", "%B %d %Y",
+        "%d %B %Y", "%d-%B-%Y", "%m/%d/%Y", "%m-%d-%Y",
+        "%d.%m.%Y", "%d.%m.%y",
     ]
 
+    _DATE_TOKEN_RE = re.compile(
+        r"^("
+        r"\d{1,2}[/-]\d{1,2}[/-]\d{2,4}"
+        r"|\d{4}[/-]\d{1,2}[/-]\d{1,2}"
+        r"|\d{1,2}[\s\-][A-Za-z]{3,9}[\s\-,]+\d{2,4}"
+        r"|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{2,4}"
+        r"|\d{1,2}\.\d{1,2}\.\d{2,4}"
+        r")"
+    )
+    _TRAIL_TIME_RE = re.compile(
+        r"(?:[T\s]+\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[APap][Mm])?(?:\s*(?:IST|UTC|GMT|[+-]\d{2}:?\d{2}|Z))?)$"
+    )
+    _BALANCE_HEADER_WORDS = ("balance", "bal", "closing", "opening", "avl", "available")
+
+    @staticmethod
+    def _to_utc_dt(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
     @classmethod
-    def parse_date(cls, date_str: str) -> Optional[datetime]:
-        """Try parsing date strings with multiple standard formats."""
-        cleaned = re.sub(r'[\r\n\t]', '', str(date_str)).strip()
-        # Handle formats with timestamps like 2024-05-10 14:32:00
-        cleaned = cleaned.split(' ')[0]
-        for fmt in cls.DATE_FORMATS:
+    def parse_date(cls, date_str: Any) -> Optional[datetime]:
+        """Parse bank/UPI date strings with timestamps, month names, or Excel serial numbers."""
+        if date_str is None:
+            return None
+        if isinstance(date_str, datetime):
+            return cls._to_utc_dt(date_str)
+        if hasattr(date_str, "to_pydatetime"):
             try:
-                return datetime.strptime(cleaned, fmt)
+                return cls._to_utc_dt(date_str.to_pydatetime())
+            except Exception:
+                pass
+
+        cleaned = re.sub(r"[\r\n\t]+", " ", str(date_str)).strip()
+        if not cleaned or cleaned.lower() in {"nan", "nat", "none", "null", "-"}:
+            return None
+
+        # Handle Excel numeric serial date
+        if re.fullmatch(r"\d{5}(?:\.\d+)?", cleaned):
+            try:
+                serial = float(cleaned)
+                if 30000 <= serial <= 65000:
+                    return cls._to_utc_dt(datetime(1899, 12, 30) + timedelta(days=int(serial)))
+            except Exception:
+                pass
+
+        # Strip optional weekday prefix ("Mon, 14 Dec 2026") and normalize commas ("Dec 14, 2026")
+        cleaned = re.sub(r"^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+", "", cleaned, flags=re.IGNORECASE)
+        normalized = re.sub(r"\s+", " ", cleaned.replace(",", " ")).strip()
+        normalized_no_tz = re.sub(r"\s+(?:IST|UTC|GMT)$", "", normalized, flags=re.IGNORECASE).strip()
+
+        # Try ISO-8601 first
+        if re.match(r"^\d{4}-\d{2}-\d{2}(?:[T\s].*)?$", cleaned):
+            try:
+                return cls._to_utc_dt(datetime.fromisoformat(cleaned.replace("Z", "+00:00")))
             except ValueError:
-                continue
+                pass
+
+        candidates = [normalized, normalized_no_tz]
+        stripped_time = cls._TRAIL_TIME_RE.sub("", normalized_no_tz).strip()
+        if stripped_time and stripped_time not in candidates:
+            candidates.append(stripped_time)
+
+        for candidate in candidates:
+            for fmt in cls.DATE_FORMATS:
+                try:
+                    return cls._to_utc_dt(datetime.strptime(candidate, fmt))
+                except ValueError:
+                    continue
         return None
+
+    @classmethod
+    def _extract_amount_and_sign(cls, val: Any) -> Tuple[float, Optional[TransactionDirection]]:
+        """Extract positive numeric amount and optional Cr/Dr/sign direction."""
+        if val is None or (isinstance(val, float) and pd.isna(val)):
+            return 0.0, None
+        raw = str(val).strip()
+        if not raw or raw.lower() in {"nan", "none", "null", "-", "--", "nil"}:
+            return 0.0, None
+
+        explicit_dir: Optional[TransactionDirection] = None
+        if re.search(r"(?:^|\b)(?:CR|CREDIT)(?:\b|$)", raw, re.IGNORECASE) or raw.startswith("+"):
+            explicit_dir = TransactionDirection.INCOMING
+        elif (
+            re.search(r"(?:^|\b)(?:DR|DEBIT)(?:\b|$)", raw, re.IGNORECASE)
+            or raw.startswith("-")
+            or (raw.startswith("(") and raw.endswith(")"))
+        ):
+            explicit_dir = TransactionDirection.OUTGOING
+
+        match = re.search(r"(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})", raw)
+        if not match:
+            return 0.0, explicit_dir
+        try:
+            amt = float(match.group(1).replace(",", ""))
+            return (amt if amt > 0 else 0.0), explicit_dir
+        except ValueError:
+            return 0.0, explicit_dir
 
     @classmethod
     def clean_amount(cls, amt_str: Any) -> float:
         """Parse numerical amounts handling commas and currency symbols."""
-        if pd.isna(amt_str):
-            return 0.0
-        cleaned = re.sub(r'[^\d.]', '', str(amt_str))
-        try:
-            return float(cleaned) if cleaned else 0.0
-        except ValueError:
-            return 0.0
+        amt, _ = cls._extract_amount_and_sign(amt_str)
+        return amt
 
     @classmethod
     def detect_category(cls, narration: str) -> str:
@@ -94,6 +183,73 @@ class StatementParser:
         return PaymentMethod.OTHER
 
     @classmethod
+    def _parse_upi_card_blocks(
+        cls,
+        lines: List[str],
+        contacts: List[ContactResponse],
+        existing_transactions: List[TransactionResponse],
+    ) -> Optional[ImportPreviewResponse]:
+        """Extract transactions from vertical/card-style UPI PDFs (PhonePe, GPay, Paytm)."""
+        records: List[List[str]] = []
+        current_date: Optional[str] = None
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            m_date = cls._DATE_TOKEN_RE.match(line)
+            if m_date and cls.parse_date(m_date.group(1)):
+                current_date = m_date.group(1)
+                window_lines = [line]
+                j = i + 1
+                while j < len(lines) and j < i + 6:
+                    nxt = lines[j]
+                    nxt_date = cls._DATE_TOKEN_RE.match(nxt)
+                    if nxt_date and cls.parse_date(nxt_date.group(1)):
+                        break
+                    window_lines.append(nxt)
+                    j += 1
+                block_text = " ".join(window_lines)
+                amt_match = re.search(
+                    r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)",
+                    block_text,
+                    re.IGNORECASE,
+                )
+                if not amt_match:
+                    amt_match = re.search(
+                        r"([\d,]+(?:\.\d{1,2})?)\s*(?:₹|rs\.?|inr)",
+                        block_text,
+                        re.IGNORECASE,
+                    )
+                if amt_match:
+                    amt_val = amt_match.group(1).replace(",", "")
+                    is_credit = bool(
+                        re.search(
+                            r"\b(credit|credited|received|refund|deposit|cr)\b",
+                            block_text,
+                            re.IGNORECASE,
+                        )
+                    )
+                    narration = re.sub(cls._DATE_TOKEN_RE, "", block_text).strip()
+                    narration = re.sub(r"(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d{1,2})?", "", narration, flags=re.IGNORECASE).strip()
+                    records.append([
+                        current_date,
+                        narration or "UPI Transaction",
+                        "" if is_credit else amt_val,
+                        amt_val if is_credit else "",
+                    ])
+                    i = j
+                    continue
+            i += 1
+
+        if not records:
+            return None
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(["Date", "Narration", "Debit", "Credit"])
+        writer.writerows(records)
+        result = cls.parse_csv_content(output.getvalue(), contacts, existing_transactions)
+        return result if result.valid_transactions else None
+
+    @classmethod
     def parse_statement_text(
         cls,
         text: str,
@@ -101,33 +257,119 @@ class StatementParser:
         existing_transactions: List[TransactionResponse]
     ) -> ImportPreviewResponse:
         """
-        Parse text extracted from tabular PDF/DOCX statements.
-        Supports comma, tab, and repeated-space column separators.
+        Parse text extracted from tabular or card-layout PDF/DOCX/TXT statements.
+        Supports delimited tables, single/multi-line dated rows, and UPI app exports.
         """
-        cleaned = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+        raw_lines = [line.strip() for line in text.splitlines() if line.strip()]
+        cleaned = "\n".join(raw_lines)
         if not cleaned:
             return ImportPreviewResponse(total_rows_parsed=0, valid_transactions=0, duplicates_detected=0, items=[])
 
-        # PDFs often extract table rows as free text. Recover rows that begin with a date
-        # and end with debit/credit numeric columns before trying generic separators.
-        date_prefix = re.compile(
-            r"^(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})\s+(.*?)\s+([\d,]+(?:\.\d{1,2})?)(?:\s+([\d,]+(?:\.\d{1,2})?))?$"
-        )
+        # 1. If the extracted text is already CSV/TSV/pipe-delimited, parse directly first
+        for sep in [",", "\t", "|", ";"]:
+            if any(line.count(sep) >= 2 for line in raw_lines[:25]):
+                try:
+                    result = cls.parse_csv_content(cleaned, contacts, existing_transactions, delimiter=sep)
+                    if result.valid_transactions:
+                        return result
+                except Exception:
+                    pass
+
+        # 2. Stitch multi-line PDF bank rows anchored by leading dates
+        stitched_rows: List[str] = []
+        for line in raw_lines:
+            if cls._DATE_TOKEN_RE.match(line):
+                stitched_rows.append(line)
+            elif stitched_rows and not re.match(r"^(?:page\s+\d+|statement\s+of|opening\s+balance|closing\s+balance)", line, re.IGNORECASE):
+                stitched_rows[-1] = f"{stitched_rows[-1]} {line}"
+
         recovered = []
-        for line in cleaned.splitlines():
-            match = date_prefix.match(line.strip())
-            if not match:
+        num_pattern = re.compile(
+            r"(?:₹|rs\.?|inr)?\s*\(?([\d,]+(?:\.\d{1,2})?)\)?(?:\s*(CR|DR))?",
+            re.IGNORECASE,
+        )
+        for line in stitched_rows:
+            m_date = cls._DATE_TOKEN_RE.match(line)
+            if not m_date:
                 continue
-            raw_date, narration, first_amount, second_amount = match.groups()
-            first_amount = first_amount.replace(",", "")
-            second_amount = (second_amount or "").replace(",", "")
-            if second_amount:
-                debit, credit = first_amount, second_amount
-            elif re.search(r"\b(?:CR|CREDIT)\b", narration, re.IGNORECASE):
-                debit, credit = "", first_amount
+            raw_date = m_date.group(1)
+            if not cls.parse_date(raw_date):
+                continue
+            rest = line[len(raw_date):].strip()
+            # Strip trailing second value date if row starts with two dates (e.g. HDFC Txn Date + Value Date)
+            m_val_date = cls._DATE_TOKEN_RE.match(rest)
+            if m_val_date and cls.parse_date(m_val_date.group(1)):
+                rest = rest[len(m_val_date.group(1)):].strip()
+
+            # Look for trailing numeric columns at the end of the line
+            tail_match = re.search(
+                r"((?:(?:₹|rs\.?|inr)?\s*\(?[\d,]+(?:\.\d{1,2})?\)?(?:\s*(?:CR|DR))?)(?:\s+(?:₹|rs\.?|inr)?\s*\(?[\d,]+(?:\.\d{1,2})?\)?(?:\s*(?:CR|DR))?){0,2})\s*$",
+                rest,
+                re.IGNORECASE,
+            )
+            if not tail_match:
+                continue
+            tail_str = tail_match.group(1).strip()
+            narration = rest[:tail_match.start()].strip()
+            nums = num_pattern.findall(tail_str)
+            amt_tokens = [
+                (float(n.replace(",", "")), n.replace(",", ""), (tag or "").upper())
+                for n, tag in nums
+                if len(n.replace(",", "").split(".")[0]) <= 8 or "." in n
+            ]
+            if not any(v > 0 for v, _, _ in amt_tokens):
+                curr_match = re.search(
+                    r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)",
+                    rest,
+                    re.IGNORECASE,
+                )
+                if not curr_match:
+                    continue
+                curr_val = curr_match.group(1).replace(",", "")
+                amt_tokens = [(float(curr_val), curr_val, "")]
+
+            debit, credit = "", ""
+            if len(amt_tokens) >= 3:
+                # Typically [Debit, Credit, Balance]
+                d_num, d_str, _ = amt_tokens[0]
+                c_num, c_str, _ = amt_tokens[1]
+                debit = d_str if d_num > 0 else ""
+                credit = c_str if c_num > 0 else ""
+                if not debit and not credit:
+                    continue
+            elif len(amt_tokens) == 2:
+                f_num, first_val, first_tag = amt_tokens[0]
+                s_num, second_val, second_tag = amt_tokens[1]
+                if f_num <= 0 and s_num > 0:
+                    credit = second_val
+                elif s_num <= 0 and f_num > 0:
+                    debit = first_val
+                else:
+                    is_balance_layout = bool(
+                        first_tag
+                        or second_tag
+                        or re.search(r"\b(?:bal|closing|opening|dr|cr|credited|debited|paid|received|upi)\b", narration, re.IGNORECASE)
+                    )
+                    if is_balance_layout:
+                        if first_tag == "CR" or (
+                            not first_tag
+                            and re.search(r"\b(?:cr|credit|credited|received|refund|deposit)\b", narration, re.IGNORECASE)
+                        ):
+                            credit = first_val
+                        else:
+                            debit = first_val
+                    else:
+                        debit, credit = first_val, second_val
             else:
-                debit, credit = first_amount, ""
-            recovered.append([raw_date, narration.strip(), debit, credit])
+                f_num, first_val, first_tag = amt_tokens[0]
+                if f_num <= 0:
+                    continue
+                if first_tag == "CR" or re.search(r"\b(?:cr|credit|credited|received|refund|deposit)\b", narration, re.IGNORECASE):
+                    credit = first_val
+                else:
+                    debit = first_val
+
+            recovered.append([raw_date, narration or "Bank Statement Entry", debit, credit])
 
         if recovered:
             output = io.StringIO()
@@ -138,21 +380,23 @@ class StatementParser:
             if result.valid_transactions:
                 return result
 
-        # Try common statement table separators, then feed normalized CSV to the shared parser.
-        candidates = [",", "\t", r"\s{2,}"]
-        for separator in candidates:
-            try:
-                frame = pd.read_csv(io.StringIO(cleaned), sep=separator, engine="python")
-                if frame.shape[1] >= 3:
-                    normalized_csv = frame.to_csv(index=False)
-                    result = cls.parse_csv_content(normalized_csv, contacts, existing_transactions)
-                    if result.valid_transactions:
-                        return result
-            except Exception:
-                continue
+        # 3. Try vertical/card-style UPI PDF layout (PhonePe / GPay / Paytm)
+        card_res = cls._parse_upi_card_blocks(raw_lines, contacts, existing_transactions)
+        if card_res:
+            return card_res
+
+        # 4. Try repeated-whitespace column tables
+        try:
+            frame = pd.read_csv(io.StringIO(cleaned), sep=r"\s{2,}", engine="python")
+            if frame.shape[1] >= 3:
+                result = cls.parse_csv_content(frame.to_csv(index=False), contacts, existing_transactions)
+                if result.valid_transactions:
+                    return result
+        except Exception:
+            pass
 
         raise ValueError(
-            "Could not identify a transaction table. Please use a statement with columns for date, description/narration, and debit/credit or amount."
+            "No recognizable transactions were found in this statement. Please upload a statement with Date, Description, and Amount or Debit/Credit columns."
         )
 
     @classmethod
@@ -222,13 +466,57 @@ class StatementParser:
         return []
 
     @classmethod
+    def _extract_html_table_rows(cls, content_bytes: bytes) -> List[List[str]]:
+        """Parse Indian bank .xls HTML table exports using stdlib html.parser."""
+        text = content_bytes.decode("utf-8", errors="replace")
+        if "<table" not in text.lower() and "<tr" not in text.lower():
+            return []
+
+        class _TableParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.rows: List[List[str]] = []
+                self._in_row = False
+                self._in_cell = False
+                self._cur_row: List[str] = []
+                self._cur_cell: List[str] = []
+
+            def handle_starttag(self, tag, attrs):
+                t = tag.lower()
+                if t == "tr":
+                    self._in_row = True
+                    self._cur_row = []
+                elif t in {"td", "th"} and self._in_row:
+                    self._in_cell = True
+                    self._cur_cell = []
+
+            def handle_endtag(self, tag):
+                t = tag.lower()
+                if t in {"td", "th"} and self._in_cell:
+                    self._in_cell = False
+                    cell_text = re.sub(r"\s+", " ", "".join(self._cur_cell)).strip()
+                    self._cur_row.append(cell_text)
+                elif t == "tr" and self._in_row:
+                    self._in_row = False
+                    if any(c.strip() for c in self._cur_row):
+                        self.rows.append(self._cur_row)
+
+            def handle_data(self, data):
+                if self._in_cell:
+                    self._cur_cell.append(data)
+
+        parser = _TableParser()
+        parser.feed(text)
+        return parser.rows
+
+    @classmethod
     def parse_xlsx_bytes(
         cls,
         content_bytes: bytes,
         contacts: List[ContactResponse],
         existing_transactions: List[TransactionResponse]
     ) -> ImportPreviewResponse:
-        """Parse Excel (.xlsx) bank/UPI statement workbooks with header detection."""
+        """Parse Excel (.xlsx / .xls) bank/UPI statement workbooks with header detection."""
         rows: List[List[str]] = []
         try:
             sheets = pd.read_excel(io.BytesIO(content_bytes), sheet_name=None, header=None)
@@ -245,20 +533,22 @@ class StatementParser:
             rows = []
 
         if not rows:
-            rows = cls._extract_xlsx_rows_stdlib(content_bytes)
+            try:
+                rows = cls._extract_xlsx_rows_stdlib(content_bytes)
+            except Exception:
+                rows = []
 
         if not rows:
+            rows = cls._extract_html_table_rows(content_bytes)
+
+        if not rows:
+            # Some bank ".xls" exports are plain CSV/TSV text files.
+            decoded = content_bytes.decode("utf-8-sig", errors="replace")
+            if any(sep in decoded for sep in ["\t", ",", ";", "|"]):
+                return cls.parse_csv_content(decoded, contacts, existing_transactions)
             return ImportPreviewResponse(total_rows_parsed=0, valid_transactions=0, duplicates_detected=0, items=[])
 
-        header_idx = 0
-        for idx, row in enumerate(rows[:20]):
-            joined = " ".join(c.lower() for c in row if c)
-            has_date = any(k in joined for k in ["date", "txn", "value"])
-            has_money = any(k in joined for k in ["amount", "debit", "credit", "withdrawal", "deposit", "narration", "description"])
-            if has_date and has_money:
-                header_idx = idx
-                break
-
+        header_idx = cls._find_header_row_idx(rows)
         headers = rows[header_idx]
         date_col_indices = {i for i, h in enumerate(headers) if "date" in h.lower()}
         normalized_rows = [headers]
@@ -284,84 +574,225 @@ class StatementParser:
         return cls.parse_csv_content(output.getvalue(), contacts, existing_transactions)
 
     @classmethod
+    def _find_header_row_idx(cls, rows: List[List[str]]) -> int:
+        for idx, row in enumerate(rows[:60]):
+            joined = " ".join(c.lower() for c in row if c)
+            has_date = bool(re.search(r"\b(date|txn\s*date|tran\s*date|value\s*dt|timestamp|paid\s*on|posting)\b", joined))
+            has_money = bool(re.search(
+                r"\b(amount|amt|debit|credit|withdrawal|withdrawals|deposit|deposits|dr|cr|narration|description|particulars|remarks|details|activity|paid|received)\b",
+                joined,
+            ))
+            if has_date and has_money:
+                return idx
+        return 0
+
+    @classmethod
+    def _detect_delimiter(cls, lines: List[str]) -> str:
+        sample = [ln for ln in lines[:25] if ln.strip()]
+        best_delim = ","
+        best_score = 0
+        for delim in (",", "\t", ";", "|"):
+            counts = [ln.count(delim) for ln in sample if ln.count(delim) > 0]
+            if not counts:
+                continue
+            score = len(counts) * 10 + max(counts)
+            if score > best_score:
+                best_score = score
+                best_delim = delim
+        return best_delim
+
+    @classmethod
+    def _col_has_token(cls, label: str, words: Tuple[str, ...]) -> bool:
+        if any(b in label for b in cls._BALANCE_HEADER_WORDS):
+            return False
+        pattern = r"(?:^|[^a-z0-9])(?:" + "|".join(re.escape(w) for w in words) + r")(?:$|[^a-z0-9])"
+        return bool(re.search(pattern, label))
+
+    @classmethod
     def parse_csv_content(
         cls,
         csv_text: str,
         contacts: List[ContactResponse],
-        existing_transactions: List[TransactionResponse]
+        existing_transactions: List[TransactionResponse],
+        delimiter: Optional[str] = None,
     ) -> ImportPreviewResponse:
-        """Parse uploaded statement CSV and return preview with duplicate detection."""
-        try:
-            # Read into pandas dataframe
-            df = pd.read_csv(io.StringIO(csv_text))
-        except Exception:
-            # Fallback to standard csv reader if pandas fails
-            lines = csv_text.strip().splitlines()
-            reader = csv.reader(lines)
-            rows = list(reader)
-            if not rows:
-                return ImportPreviewResponse(total_rows_parsed=0, valid_transactions=0, duplicates_detected=0, items=[])
-            headers = [h.strip() for h in rows[0]]
-            df = pd.DataFrame(rows[1:], columns=headers)
+        """Parse uploaded statement CSV/TSV (skipping bank metadata headers) with duplicate detection."""
+        raw_lines = [ln for ln in csv_text.replace("\r\n", "\n").replace("\r", "\n").splitlines() if ln.strip()]
+        if not raw_lines:
+            return ImportPreviewResponse(total_rows_parsed=0, valid_transactions=0, duplicates_detected=0, items=[])
 
+        delim = delimiter or cls._detect_delimiter(raw_lines)
+        parsed_rows = list(csv.reader(raw_lines, delimiter=delim))
+        parsed_rows = [[cell.strip() for cell in row] for row in parsed_rows if any(c.strip() for c in row)]
+        if not parsed_rows:
+            return ImportPreviewResponse(total_rows_parsed=0, valid_transactions=0, duplicates_detected=0, items=[])
+
+        header_idx = cls._find_header_row_idx(parsed_rows)
+        header_row = parsed_rows[header_idx]
+        joined_header = " ".join(c.lower() for c in header_row if c)
+        has_valid_header = bool(
+            re.search(r"\b(date|txn|tran|value|timestamp|paid\s*on|posting)\b", joined_header)
+        )
+
+        if has_valid_header:
+            # Make duplicate/blank header column names unique so DataFrame access never collides
+            seen_cols: dict[str, int] = {}
+            headers: List[str] = []
+            for idx, col in enumerate(header_row):
+                base = col.strip() or f"col_{idx}"
+                count = seen_cols.get(base, 0)
+                seen_cols[base] = count + 1
+                headers.append(base if count == 0 else f"{base}_{count}")
+            data_rows = parsed_rows[header_idx + 1:]
+        else:
+            # Positional fallback for headerless bank CSV files
+            max_cols = max(len(r) for r in parsed_rows)
+            headers = [f"col_{i}" for i in range(max_cols)]
+            data_rows = parsed_rows
+
+        normalized_data: List[List[str]] = []
+        width = len(headers)
+        for row in data_rows:
+            if len(row) < width:
+                normalized_data.append(row + [""] * (width - len(row)))
+            elif len(row) > width:
+                normalized_data.append(row[:width])
+            else:
+                normalized_data.append(row)
+
+        df = pd.DataFrame(normalized_data, columns=headers)
         if df.empty:
             return ImportPreviewResponse(total_rows_parsed=0, valid_transactions=0, duplicates_detected=0, items=[])
 
-        # Normalize column names to lowercase
+        # Normalize column names to lowercase using word boundaries so 'description' never matches 'cr'
         col_map = {col: str(col).strip().lower() for col in df.columns}
-        
-        date_col = next((c for c, l in col_map.items() if any(k in l for k in ["date", "txn date", "value date"])), None)
-        desc_col = next((c for c, l in col_map.items() if any(k in l for k in ["narration", "description", "particulars", "remarks", "details"])), None)
-        debit_col = next((c for c, l in col_map.items() if any(k in l for k in ["debit", "withdrawal", "dr"])), None)
-        credit_col = next((c for c, l in col_map.items() if any(k in l for k in ["credit", "deposit", "cr"])), None)
-        amount_col = next((c for c, l in col_map.items() if "amount" in l and c != debit_col and c != credit_col), None)
-        ref_col = next((c for c, l in col_map.items() if any(k in l for k in ["ref", "chq", "utr", "txn id", "reference"])), None)
+
+        date_col = next(
+            (c for c, l in col_map.items() if cls._col_has_token(l, (
+                "txn date", "transaction date", "value date", "value dt", "tran date",
+                "posting date", "paid on", "date & time", "date", "timestamp", "datetime"
+            ))),
+            None,
+        )
+        desc_col = next(
+            (c for c, l in col_map.items() if cls._col_has_token(l, (
+                "narration", "description", "particulars", "remarks", "details",
+                "transaction details", "activity", "merchant", "note", "notes", "title", "payee"
+            ))),
+            None,
+        )
+        debit_col = next(
+            (c for c, l in col_map.items() if c != date_col and c != desc_col and "date" not in l and cls._col_has_token(l, (
+                "debit", "debits", "withdrawal", "withdrawals", "withdrawal amt",
+                "debit amount", "dr", "paid", "money out", "spent", "outflow"
+            ))),
+            None,
+        )
+        credit_col = next(
+            (c for c, l in col_map.items() if c != date_col and c != desc_col and "date" not in l and cls._col_has_token(l, (
+                "credit", "credits", "deposit", "deposits", "deposit amt",
+                "credit amount", "cr", "received", "money in", "inflow"
+            ))),
+            None,
+        )
+        amount_col = next(
+            (c for c, l in col_map.items() if c not in {date_col, desc_col, debit_col, credit_col} and "date" not in l and cls._col_has_token(l, (
+                "txn amount", "transaction amount", "amount", "amt", "total amount", "total"
+            ))),
+            None,
+        )
+        type_col = next(
+            (c for c, l in col_map.items() if c not in {date_col, desc_col, debit_col, credit_col, amount_col} and "date" not in l and cls._col_has_token(l, (
+                "txn type", "transaction type", "dr/cr", "cr/dr", "dr / cr", "type", "direction"
+            ))),
+            None,
+        )
+        status_col = next(
+            (c for c, l in col_map.items() if cls._col_has_token(l, ("status", "state"))),
+            None,
+        )
+        ref_col = next(
+            (c for c, l in col_map.items() if cls._col_has_token(l, (
+                "ref", "ref no", "chq", "utr", "rrn", "txn id", "transaction id", "reference"
+            ))),
+            None,
+        )
+
+        # Positional column auto-inference for headerless CSVs
+        if date_col is None and not has_valid_header and len(df.columns) >= 3:
+            sample_row = df.iloc[0]
+            for c in df.columns:
+                if cls.parse_date(sample_row[c]):
+                    date_col = c
+                    break
+            non_date = [c for c in df.columns if c != date_col]
+            if len(non_date) >= 2:
+                desc_col = desc_col or non_date[0]
+                if len(non_date) >= 3:
+                    debit_col = debit_col or non_date[1]
+                    credit_col = credit_col or non_date[2]
+                else:
+                    amount_col = amount_col or non_date[1]
 
         items: List[NormalizedImportTransaction] = []
         duplicates_count = 0
 
         for _, row in df.iterrows():
+            # Skip non-completed statuses if an explicit Status column marks failure/cancellation
+            if status_col and not pd.isna(row[status_col]):
+                st_val = str(row[status_col]).strip().upper()
+                if any(bad in st_val for bad in ("FAIL", "CANCEL", "DECLIN", "REJECT", "REVERS", "PENDING")):
+                    continue
+
             # Date
-            raw_date = str(row[date_col]) if date_col and not pd.isna(row[date_col]) else ""
-            parsed_date = cls.parse_date(raw_date) if raw_date else None
+            raw_date = str(row[date_col]).strip() if date_col and not pd.isna(row[date_col]) else ""
+            parsed_date = cls.parse_date(row[date_col]) if date_col and not pd.isna(row[date_col]) else None
             if not parsed_date:
                 continue
 
             # Narration
-            raw_desc = str(row[desc_col]).strip() if desc_col and not pd.isna(row[desc_col]) else "Bank Transaction"
+            raw_desc = str(row[desc_col]).strip() if desc_col and not pd.isna(row[desc_col]) else ""
+            if not raw_desc or raw_desc.lower() == "nan":
+                raw_desc = "Bank Transaction"
 
             # Reference ID
             ref_id = None
             if ref_col and not pd.isna(row[ref_col]):
                 ref_str = str(row[ref_col]).strip()
-                if ref_str and ref_str != "nan":
+                if ref_str and ref_str.lower() not in {"nan", "none", "-", "nil"}:
                     ref_id = ref_str
             if not ref_id:
-                # Try extracting UPI ref number (12 digits) from narration
-                ref_match = re.search(r'\b\d{12}\b', raw_desc)
+                ref_match = re.search(r"\b\d{12}\b", raw_desc)
                 if ref_match:
                     ref_id = ref_match.group(0)
 
             # Amount and Direction
-            debit_amt = cls.clean_amount(row[debit_col]) if debit_col else 0.0
-            credit_amt = cls.clean_amount(row[credit_col]) if credit_col else 0.0
-            
-            if debit_amt > 0:
+            debit_amt, _ = cls._extract_amount_and_sign(row[debit_col]) if debit_col else (0.0, None)
+            credit_amt, _ = cls._extract_amount_and_sign(row[credit_col]) if credit_col else (0.0, None)
+
+            if debit_amt > 0 and credit_amt == 0:
                 amount = debit_amt
                 direction = TransactionDirection.OUTGOING
-            elif credit_amt > 0:
+            elif credit_amt > 0 and debit_amt == 0:
                 amount = credit_amt
                 direction = TransactionDirection.INCOMING
+            elif debit_amt > 0:
+                amount = debit_amt
+                direction = TransactionDirection.OUTGOING
             elif amount_col:
-                raw_amt = cls.clean_amount(row[amount_col])
-                # Check if there is a type column (DR/CR)
-                type_col = next((c for c, l in col_map.items() if "type" in l), None)
-                if type_col and str(row[type_col]).strip().upper() in ["CR", "CREDIT"]:
-                    amount = raw_amt
+                raw_amt, sign_dir = cls._extract_amount_and_sign(row[amount_col])
+                type_val = str(row[type_col]).strip().upper() if type_col and not pd.isna(row[type_col]) else ""
+                if any(tok in type_val for tok in ("CR", "CREDIT", "RECEIV", "DEPOSIT", "INCOMING", "REFUND")):
+                    direction = TransactionDirection.INCOMING
+                elif any(tok in type_val for tok in ("DR", "DEBIT", "PAID", "SENT", "WITHDRAW", "OUTGOING", "SPENT")):
+                    direction = TransactionDirection.OUTGOING
+                elif sign_dir is not None:
+                    direction = sign_dir
+                elif re.search(r"\b(?:received\s+from|credited|refund)\b", raw_desc, re.IGNORECASE):
                     direction = TransactionDirection.INCOMING
                 else:
-                    amount = raw_amt
                     direction = TransactionDirection.OUTGOING
+                amount = raw_amt
             else:
                 continue
 
@@ -379,16 +810,13 @@ class StatementParser:
             is_dup = False
             dup_reason = None
             for ex in existing_transactions:
-                # Match by reference id
                 if ref_id and ex.reference_id and str(ref_id) == str(ex.reference_id):
                     is_dup = True
                     dup_reason = f"Matches existing transaction reference {ref_id}"
                     break
-                # Match by exact amount, direction, and same calendar date
                 if ex.amount == amount and ex.direction == direction:
-                    ex_date = ex.transaction_date.date() if isinstance(ex.transaction_date, datetime) else None
+                    ex_date = cls._to_utc_dt(ex.transaction_date).date() if isinstance(ex.transaction_date, datetime) else None
                     if ex_date and abs((ex_date - parsed_date.date()).days) <= 1:
-                        # If description or contact also closely aligns
                         is_dup = True
                         dup_reason = f"Duplicate {amount} on {parsed_date.strftime('%Y-%m-%d')}"
                         break
