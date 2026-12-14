@@ -28,12 +28,16 @@ def get_ledger_bootstrap(current_user: dict = Depends(get_current_user)):
         groups = db.get_groups(user_id)
         reminders = db.get_reminders(user_id)
 
+    computed_contacts = sorted(
+        (LedgerCalculationEngine.calculate_contact_ledger(c, transactions).contact for c in contacts),
+        key=lambda x: x.name,
+    )
     summary = LedgerCalculationEngine.calculate_dashboard_kpis(contacts, transactions)
     pending_transactions = [t for t in transactions if t.status == TransactionStatus.PENDING_REVIEW]
     repayment_suggestions = RepaymentDetector.find_all_pending_repayment_opportunities(contacts, transactions)
     return {
         "summary": summary,
-        "contacts": contacts,
+        "contacts": computed_contacts,
         "transactions": transactions,
         "pending_transactions": pending_transactions,
         "groups": groups,

@@ -38,6 +38,12 @@ class LedgerCalculationEngine:
        - Computes private repayment discipline indicators (on-time %, loan counts).
     """
 
+    @staticmethod
+    def _dt_utc(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
     @classmethod
     def calculate_contact_ledger(
         cls,
@@ -49,7 +55,7 @@ class LedgerCalculationEngine:
         contact_txns = [t for t in transactions if t.contact_id == contact.id]
         
         # Sort chronologically for timeline & running balance calculation
-        sorted_txns = sorted(contact_txns, key=lambda x: x.transaction_date)
+        sorted_txns = sorted(contact_txns, key=lambda x: cls._dt_utc(x.transaction_date))
 
         # Multi-currency trackers: { "INR": { "sent": 0.0, "received": 0.0, "receivable": 0.0, "payable": 0.0 } }
         currencies: Dict[str, Dict[str, float]] = {}
@@ -144,7 +150,7 @@ class LedgerCalculationEngine:
                         currencies[curr]["repayments_received"] += amt
                         running_net_balance -= amt
                         # Check on-time settlement if linked to loan
-                        if txn.due_date and txn.transaction_date <= txn.due_date:
+                        if txn.due_date and cls._dt_utc(txn.transaction_date) <= cls._dt_utc(txn.due_date):
                             on_time_loans_count += 1
                     elif txn.classification in [TransactionClassification.SHARED_EXPENSE, TransactionClassification.GROUP_EXPENSE]:
                         shared_expense_payable += amt
@@ -248,8 +254,8 @@ class LedgerCalculationEngine:
             outstanding_payable=outstanding_payable,
             net_balance=net_balance,
             transaction_count=len(active_contact_txns),
-            transactions=sorted(active_contact_txns, key=lambda x: x.transaction_date, reverse=True),
-            timeline=sorted(timeline_items, key=lambda x: x.date, reverse=True),
+            transactions=sorted(active_contact_txns, key=lambda x: cls._dt_utc(x.transaction_date), reverse=True),
+            timeline=sorted(timeline_items, key=lambda x: cls._dt_utc(x.date), reverse=True),
             balances_by_currency=balances_by_currency
         )
 
@@ -315,7 +321,7 @@ class LedgerCalculationEngine:
         # Sort friends with pending balances by highest absolute net balance
         friends_with_pending.sort(key=lambda c: abs(c.net_balance), reverse=True)
 
-        sorted_recent = sorted(transactions, key=lambda x: x.transaction_date, reverse=True)[:10]
+        sorted_recent = sorted(transactions, key=lambda x: cls._dt_utc(x.transaction_date), reverse=True)[:10]
 
         return DashboardKPISummary(
             total_sent=round(total_sent, 2),
@@ -349,15 +355,17 @@ class LedgerCalculationEngine:
         filtered_txns = transactions
 
         if timeframe == "today":
-            filtered_txns = [t for t in transactions if t.transaction_date.date() == now.date()]
+            filtered_txns = [t for t in transactions if cls._dt_utc(t.transaction_date).date() == now.date()]
         elif timeframe == "week":
-            filtered_txns = [t for t in transactions if (now - t.transaction_date).days <= 7]
+            filtered_txns = [t for t in transactions if (now - cls._dt_utc(t.transaction_date)).days <= 7]
         elif timeframe == "month":
-            filtered_txns = [t for t in transactions if t.transaction_date.year == now.year and t.transaction_date.month == now.month]
+            filtered_txns = [t for t in transactions if cls._dt_utc(t.transaction_date).year == now.year and cls._dt_utc(t.transaction_date).month == now.month]
         elif timeframe == "year":
-            filtered_txns = [t for t in transactions if t.transaction_date.year == now.year]
+            filtered_txns = [t for t in transactions if cls._dt_utc(t.transaction_date).year == now.year]
         elif timeframe == "custom" and start_date and end_date:
-            filtered_txns = [t for t in transactions if start_date <= t.transaction_date <= end_date]
+            s_utc = cls._dt_utc(start_date)
+            e_utc = cls._dt_utc(end_date)
+            filtered_txns = [t for t in transactions if s_utc <= cls._dt_utc(t.transaction_date) <= e_utc]
 
         # Calculate contact summaries
         top_debtors = []
@@ -410,7 +418,7 @@ class LedgerCalculationEngine:
                 t.classification == TransactionClassification.LOAN and
                 t.direction == TransactionDirection.OUTGOING and
                 t.due_date and
-                t.due_date < now and
+                cls._dt_utc(t.due_date) < now and
                 t.status in [TransactionStatus.CONFIRMED, TransactionStatus.RESOLVED]
             ):
                 overdue_loans.append({
@@ -419,7 +427,7 @@ class LedgerCalculationEngine:
                     "contact_name": t.contact_name or "Friend",
                     "amount": t.amount,
                     "due_date": t.due_date.isoformat(),
-                    "days_overdue": (now - t.due_date).days
+                    "days_overdue": (now - cls._dt_utc(t.due_date)).days
                 })
 
         top_debtors.sort(key=lambda x: x["amount_owed"], reverse=True)
