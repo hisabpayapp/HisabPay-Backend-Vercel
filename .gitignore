@@ -1,0 +1,23 @@
+
+.env
+.env.*
+!.env.example
+
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+*service-account*.json
+firebase-service-account*.json
+serviceAccountKey*.json
+
+*.pem
+*.key
+
+# HisabPay deployment security
+secrets/
+.pytest_cache/
+.vercel/
+*firebase-adminsdk*.json
+

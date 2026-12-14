@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // HisabPay accesses Firestore through the authenticated FastAPI backend.
+    // Firebase Admin SDK bypasses rules; never expose service credentials to clients.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
