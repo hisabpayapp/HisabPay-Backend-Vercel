@@ -1,10 +1,11 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.core.config import settings
-from app.core.firebase import init_firebase, is_firebase_active
+from app.core.firebase import get_firebase_init_error, init_firebase, is_firebase_active
 from app.api import (
     auth,
     contacts,
@@ -31,8 +32,6 @@ from app.api import (
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_firebase()
-    if settings.ENVIRONMENT.lower() in {"production", "prod"} and not is_firebase_active():
-        raise RuntimeError("Production startup blocked: Firebase Firestore is not initialized.")
     yield
 
 
@@ -80,7 +79,8 @@ def root():
     return {
         "app": "HisabPay Backend API",
         "version": settings.VERSION,
-        "status": "online",
+        "status": "online" if is_firebase_active() else "degraded",
+        "firestore": "connected" if is_firebase_active() else "unavailable",
         "docs_url": "/docs",
     }
 
@@ -89,11 +89,21 @@ def root():
 def healthcheck():
     firebase_ready = is_firebase_active()
     if settings.ENVIRONMENT.lower() in {"production", "prod"} and not firebase_ready:
-        return {"status": "unhealthy", "firestore": "unavailable"}
+        payload = {"status": "unhealthy", "firestore": "unavailable"}
+        detail = get_firebase_init_error()
+        if detail:
+            payload["detail"] = detail
+        return JSONResponse(status_code=503, content=payload)
     return {
         "status": "ok",
         "firestore": "connected" if firebase_ready else "local-development",
     }
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+@app.get("/favicon.png", include_in_schema=False)
+def favicon():
+    return Response(status_code=204)
 
 
 if __name__ == "__main__":

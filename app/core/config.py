@@ -46,11 +46,6 @@ class Settings(BaseSettings):
                 raise ValueError("DEBUG must be false in production.")
             if "*" in self.CORS_ORIGINS:
                 raise ValueError("Wildcard CORS origins are not allowed in production.")
-            if not self.FIREBASE_CREDENTIALS_PATH and not self.FIREBASE_CREDENTIALS_JSON:
-                raise ValueError(
-                    "Firebase credentials (FIREBASE_CREDENTIALS_JSON or FIREBASE_CREDENTIALS_PATH) "
-                    "are required in production."
-                )
         return self
 
 

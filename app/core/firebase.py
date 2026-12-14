@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 _firebase_app = None
 _firestore_client = None
+_firebase_init_error: Optional[str] = None
 
 
 def _resolve_credentials_path(cred_path: str) -> Optional[str]:
@@ -60,9 +61,16 @@ def get_firebase_admin_app():
 
     cred_json = settings.FIREBASE_CREDENTIALS_JSON
     cred_path = settings.FIREBASE_CREDENTIALS_PATH
+    if not cred_json and cred_path and cred_path.strip().startswith("{"):
+        cred_json = cred_path
 
     if cred_json:
-        info = _parse_service_account_json(cred_json)
+        try:
+            info = _parse_service_account_json(cred_json)
+        except Exception as exc:
+            raise ValueError(
+                "Invalid FIREBASE_CREDENTIALS_JSON format. Provide valid service-account JSON or base64-encoded JSON."
+            ) from exc
         credential = credentials.Certificate(info)
         _firebase_app = firebase_admin.initialize_app(credential, options or None)
     elif cred_path:
@@ -74,12 +82,13 @@ def get_firebase_admin_app():
             )
         credential = credentials.Certificate(resolved)
         _firebase_app = firebase_admin.initialize_app(credential, options or None)
-    elif settings.ENVIRONMENT.lower() in {"production", "prod"}:
+    elif settings.ENVIRONMENT.lower() in {"production", "prod"} and (
+        os.getenv("K_SERVICE") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+    ):
         _firebase_app = firebase_admin.initialize_app(options=options or None)
     else:
         raise RuntimeError(
-            "Firebase Admin credentials are not configured. Set FIREBASE_CREDENTIALS_JSON "
-            "or FIREBASE_CREDENTIALS_PATH."
+            "Firebase Admin credentials are not configured. Set FIREBASE_CREDENTIALS_JSON in Vercel Environment Variables (or FIREBASE_CREDENTIALS_PATH locally)."
         )
 
     logger.info("Firebase Admin initialized for project %s", settings.FIREBASE_PROJECT_ID or "from credentials")
@@ -87,20 +96,20 @@ def get_firebase_admin_app():
 
 
 def init_firebase():
-    """Initialize and return Firestore. Firebase Admin auth can initialize independently."""
-    global _firestore_client
+    """Initialize and return Firestore without crashing ASGI startup on misconfiguration."""
+    global _firestore_client, _firebase_init_error
     if _firestore_client is not None:
         return _firestore_client
     try:
         from firebase_admin import firestore
         app = get_firebase_admin_app()
         _firestore_client = firestore.client(app=app)
+        _firebase_init_error = None
         logger.info("Firestore initialized.")
         return _firestore_client
-    except Exception:
+    except Exception as exc:
+        _firebase_init_error = f"{type(exc).__name__}: {exc}"
         logger.exception("Firestore initialization failed.")
-        if settings.ENVIRONMENT.lower() in {"production", "prod"}:
-            raise
         return None
 
 
@@ -110,3 +119,7 @@ def get_firestore_client():
 
 def is_firebase_active() -> bool:
     return _firestore_client is not None
+
+
+def get_firebase_init_error() -> Optional[str]:
+    return _firebase_init_error
